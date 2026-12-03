@@ -2,47 +2,54 @@
 
 ## Overview
 
-The PHP SDK does NOT have a sandbox like Python or TypeScript. There is no automatic enforcement of determinism — the developer must be disciplined. The SDK provides runtime command-ordering checks only.
+The PHP SDK has **no sandbox**. Nothing stops Workflow code from calling `time()`, `rand()`, `file_get_contents()` or a database. Determinism is the responsibility of the developer. The SDK gives deterministic replacements, a guard against commands from read-only callbacks, and the `WorkflowReplayer` for replay tests.
 
 ## Why Determinism Matters: History Replay
 
-Temporal provides durable execution through **History Replay**. When a Worker needs to restore workflow state (after a crash, cache eviction, or to continue after a long timer), it re-executes the workflow code from the beginning, which requires the workflow code to be **deterministic**.
+Temporal re-executes Workflow code on recovery and matches its commands against the recorded history. See [Temporal determinism rules](../core/determinism.md) for a deep explanation.
 
-See `references/core/determinism.md` for the full explanation.
+## SDK Protection
 
-## SDK Protection / Runtime Checking
+The SDK does not detect forbidden PHP functions. A non-deterministic call is found only when replay produces a different command. See [determinism protection](determinism-protection.md) for the read-only callback guard and the panic policy.
 
-The PHP SDK performs runtime checks that detect adding, removing, or reordering calls to:
+## Forbidden Operations in Workflows
 
-- `ExecuteActivity()`
-- `ExecuteChildWorkflow()`
-- `NewTimer()`
-- `RequestCancelWorkflow()`
-- `SideEffect()`
-- `SignalExternalWorkflow()`
-- `Sleep()`
+- `sleep()`, `usleep()` - block the worker event loop
+- `time()`, `microtime()`, `new \DateTime()`, `Carbon::now()` - wall-clock time
+- `rand()`, `mt_rand()`, `random_int()`, `uniqid()` - non-deterministic values
+- File, network and database I/O, including ORM lazy loading
+- `getenv()`, `$_ENV`, mutable static state - values can change between runs
+- `echo`, `print`, `var_dump()` - the output repeats on replay
 
-**This is NOT a thorough check** — it does not verify arguments or timer durations. Non-determinism that doesn't reorder commands will go undetected. Use replay testing to catch subtler issues.
+## Safe Builtin Alternatives to Common Non Deterministic Things
 
-## Forbidden Operations
+| Forbidden | Safe Alternative |
+| -- | -- |
+| `sleep($n)` | `yield Workflow::timer($n)` |
+| `time()` / `new \DateTime()` | `Workflow::now()` (returns `\DateTimeInterface`) |
+| `random_int(1, 100)` | `yield Workflow::sideEffect(fn() => random_int(1, 100))` |
+| `Uuid::uuid4()` | `yield Workflow::uuid()` / `yield Workflow::uuid4()` |
+| `Uuid::uuid7()` | `yield Workflow::uuid7()` |
+| `$logger->info()` / `echo` | `Workflow::getLogger()->info(...)` |
+| DB query / HTTP call | An Activity |
 
-These must NOT be used in workflow code:
+`Workflow::now()`, `allHandlersFinished()` and the Search Attribute and Memo upserts are synchronous: do not `yield` them. `timer()`, `sideEffect()`, `uuid()`, `uuid4()`, `uuid7()`, `getVersion()` and `continueAsNew()` return promises: use `yield`.
 
-- No direct I/O: `fopen()`, `file_get_contents()`, `curl_*`, PDO, etc.
-- No `sleep()` — use `yield Workflow::timer(new \DateInterval('PT10S'))`
-- No `time()`, `date()`, `microtime()` — use `Workflow::now()`
-- No `rand()`, `random_int()`, `uniqid()` — use `yield Workflow::sideEffect()`
-- No blocking SPL functions
-- No mutable global state
+Replay does not run the `sideEffect()` callback: it uses the recorded value. Do not do I/O, payments, or changes to Workflow properties in the callback. Use only its yielded result.
 
 ## Testing Replay Compatibility
 
-Use the `WorkflowReplayer` class to verify your code changes are compatible with existing histories. See the Workflow Replay Testing section of `references/php/testing.md`.
+Use `Temporal\Testing\Replay\WorkflowReplayer` to replay recorded histories against the current code. See the [testing guide](testing.md#workflow-replay-testing) for details.
+
+```php
+use Temporal\Testing\Replay\WorkflowReplayer;
+
+(new WorkflowReplayer())->replayFromJSON('Order', __DIR__ . '/histories/order.json');
+```
 
 ## Best Practices
 
-1. Use `Workflow::now()` for all time and date operations
-2. Use `yield Workflow::sideEffect()` for any non-deterministic values
-3. Delegate all I/O to activities
-4. Test with `WorkflowReplayer` to catch non-determinism
-5. Use `Workflow::getLogger()` instead of `error_log()` for replay-safe logging
+- Use `Workflow::now()`, `timer()`, `sideEffect()`, `uuid()` and `getLogger()` instead of the PHP equivalents.
+- Delegate all I/O, network calls, and side effects to Activities.
+- Do not branch on environment variables or configuration that can change. Pass them as Workflow input.
+- Run replay tests against saved histories before you deploy Workflow changes.

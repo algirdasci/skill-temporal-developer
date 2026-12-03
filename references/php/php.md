@@ -2,17 +2,21 @@
 
 ## Overview
 
-The Temporal PHP SDK (`temporal/sdk`) uses RoadRunner as the application server to run workflows and activities. PHP 8.1+ required. Workflows and activities are defined as classes using PHP attributes (`#[WorkflowInterface]`, `#[ActivityInterface]`, etc.). Async operations use generators with `yield` instead of `await`. There is no sandbox — the SDK relies on runtime determinism checks to detect non-deterministic code.
+The Temporal PHP SDK (`temporal/sdk`) runs Workflows and Activities inside PHP worker processes that [RoadRunner](https://roadrunner.dev) starts and supervises. RoadRunner embeds the Temporal Go SDK, polls the server, and forwards tasks to PHP. SDK 2.20+ requires PHP 8.2+ and recommends RoadRunner v3. Workflow code is a coroutine: asynchronous operations return promises, and the Workflow waits for them with `yield`. The SDK has no determinism sandbox.
 
 ## Quick Demo of Temporal
 
-**Add Dependency on Temporal:** Install the SDK via Composer:
+**Add Dependency on Temporal:** Install the SDK and download the RoadRunner binary:
 
 ```bash
 composer require temporal/sdk
+./vendor/bin/rr get-binary
 ```
 
+Configure Composer PSR-4 autoloading (`"App\\": "src/"`). The SDK requires the `curl` and `json` PHP extensions. The client needs the `grpc` extension. The `protobuf` extension is optional and makes serialization faster.
+
 **src/Activity/GreetingActivityInterface.php** - Activity interface:
+
 ```php
 <?php
 
@@ -23,7 +27,7 @@ namespace App\Activity;
 use Temporal\Activity\ActivityInterface;
 use Temporal\Activity\ActivityMethod;
 
-#[ActivityInterface]
+#[ActivityInterface(prefix: 'Greeting.')]
 interface GreetingActivityInterface
 {
     #[ActivityMethod]
@@ -32,6 +36,7 @@ interface GreetingActivityInterface
 ```
 
 **src/Activity/GreetingActivity.php** - Activity implementation:
+
 ```php
 <?php
 
@@ -39,7 +44,7 @@ declare(strict_types=1);
 
 namespace App\Activity;
 
-class GreetingActivity implements GreetingActivityInterface
+final class GreetingActivity implements GreetingActivityInterface
 {
     public function greet(string $name): string
     {
@@ -49,6 +54,7 @@ class GreetingActivity implements GreetingActivityInterface
 ```
 
 **src/Workflow/GreetingWorkflowInterface.php** - Workflow interface:
+
 ```php
 <?php
 
@@ -56,18 +62,21 @@ declare(strict_types=1);
 
 namespace App\Workflow;
 
+use Temporal\Workflow\ReturnType;
 use Temporal\Workflow\WorkflowInterface;
 use Temporal\Workflow\WorkflowMethod;
 
 #[WorkflowInterface]
 interface GreetingWorkflowInterface
 {
-    #[WorkflowMethod]
+    #[WorkflowMethod(name: 'Greeting')]
+    #[ReturnType('string')]
     public function greet(string $name): \Generator;
 }
 ```
 
 **src/Workflow/GreetingWorkflow.php** - Workflow implementation:
+
 ```php
 <?php
 
@@ -77,17 +86,18 @@ namespace App\Workflow;
 
 use App\Activity\GreetingActivityInterface;
 use Temporal\Activity\ActivityOptions;
+use Temporal\Internal\Workflow\ActivityProxy;
 use Temporal\Workflow;
 
-class GreetingWorkflow implements GreetingWorkflowInterface
+final class GreetingWorkflow implements GreetingWorkflowInterface
 {
-    private GreetingActivityInterface $activity;
+    private ActivityProxy|GreetingActivityInterface $activity;
 
     public function __construct()
     {
         $this->activity = Workflow::newActivityStub(
             GreetingActivityInterface::class,
-            ActivityOptions::new()->withStartToCloseTimeout(30)
+            ActivityOptions::new()->withStartToCloseTimeout(30),
         );
     }
 
@@ -98,7 +108,8 @@ class GreetingWorkflow implements GreetingWorkflowInterface
 }
 ```
 
-**worker.php** - Worker setup (runs via RoadRunner, processes tasks indefinitely):
+**worker.php** - Worker setup (RoadRunner starts this file; it processes tasks until stopped):
+
 ```php
 <?php
 
@@ -110,42 +121,60 @@ use Temporal\WorkerFactory;
 
 require __DIR__ . '/vendor/autoload.php';
 
-// Create the worker factory (connects via RoadRunner)
 $factory = WorkerFactory::create();
 
-// Create a worker bound to a task queue
 $worker = $factory->newWorker('my-task-queue');
-
-// Register workflow and activity implementations
 $worker->registerWorkflowTypes(GreetingWorkflow::class);
 $worker->registerActivity(GreetingActivity::class);
 
-// Start processing tasks (blocks until stopped)
 $factory->run();
+```
+
+**.rr.yaml** - RoadRunner configuration:
+
+```yaml
+version: "3"
+
+rpc:
+  listen: tcp://127.0.0.1:6001
+
+server:
+  command: "php worker.php"
+
+temporal:
+  address: "127.0.0.1:7233"
+  activities:
+    num_workers: 4
+
+logs:
+  level: info
 ```
 
 **Start the dev server:** Start `temporal server start-dev` in the background.
 
-**Start the worker:** Start `php worker.php` in the background (RoadRunner must be available; alternatively use `./rr serve` with an `.rr.yaml` config).
+**Start the worker:** Start `./rr serve -c .rr.yaml` in the background. Do not run `php worker.php` directly: the worker needs the RoadRunner transport.
 
 **starter.php** - Start a workflow execution:
+
 ```php
 <?php
 
 declare(strict_types=1);
 
 use App\Workflow\GreetingWorkflowInterface;
+use Temporal\Client\GRPC\ServiceClient;
 use Temporal\Client\WorkflowClient;
 use Temporal\Client\WorkflowOptions;
-use Temporal\Client\GRPC\ServiceClient;
 
 require __DIR__ . '/vendor/autoload.php';
 
-$client = WorkflowClient::create(ServiceClient::create('localhost:7233'));
+$client = WorkflowClient::create(ServiceClient::create('127.0.0.1:7233'));
 
 $workflow = $client->newWorkflowStub(
     GreetingWorkflowInterface::class,
-    WorkflowOptions::new()->withTaskQueue('my-task-queue')
+    WorkflowOptions::new()
+        ->withWorkflowId('greeting-world')
+        ->withTaskQueue('my-task-queue'),
 );
 
 $result = $workflow->greet('World');
@@ -155,89 +184,91 @@ echo "Result: {$result}" . PHP_EOL;
 
 **Run the workflow:** Run `php starter.php`. Should output: `Result: Hello, World!`.
 
-
 ## Key Concepts
 
 ### Workflow Definition
-- Use `#[WorkflowInterface]` attribute on the interface
-- Use `#[WorkflowMethod]` on the entry point method
-- Workflow method must return `\Generator` (use `yield` for async calls)
-- Use `#[SignalMethod]`, `#[QueryMethod]`, `#[UpdateMethod]` attributes for handlers
-- Implementation class does not need any attributes — attributes go on the interface
+
+- Put `#[WorkflowInterface]` on the interface (or directly on the class) and `#[WorkflowMethod]` on the entry method.
+- A method that contains `yield` is a generator. Declare its return type as `\Generator` (or omit it). Use `#[ReturnType(...)]` to describe the serialized result.
+- Use `#[SignalMethod]`, `#[QueryMethod]`, `#[UpdateMethod]` and `#[UpdateValidatorMethod]` for message handlers.
+- Use `#[WorkflowInit]` on the constructor to receive the Workflow input before any handler runs. See [advanced features](advanced-features.md#workflow-init-attribute).
 
 ### Activity Definition
-- Use `#[ActivityInterface]` attribute on the interface
-- Use `#[ActivityMethod]` on each activity method
-- Implementation class contains the actual logic — no Temporal attributes needed
-- Activities can perform I/O, call external services, use `sleep()`, etc.
+
+- Put `#[ActivityInterface]` on the interface and `#[ActivityMethod]` on each method.
+- The registered Activity Type is `prefix` + method name, for example `Greeting.greet`.
+- The implementation is ordinary PHP code. It can do I/O, call services, and block.
+
+### Evolving Inputs and Results
+
+The JSON converter creates DTOs without their constructor. Add a new field as a property with a property default (`public ?string $couponCode = null;`), not as a constructor parameter. See [data handling](data-handling.md#typed-inputs-and-results).
 
 ### Worker Setup
-- Create `WorkerFactory::create()` — connects through RoadRunner
-- Call `$factory->newWorker('task-queue')` to bind to a task queue
-- Register workflow types: `$worker->registerWorkflowTypes(MyWorkflow::class)`
-- Register activities: `$worker->registerActivity(MyActivity::class)` (or pass an instance)
-- Call `$factory->run()` to start processing (blocks)
+
+- `WorkerFactory::create()` connects to RoadRunner, not directly to the server. The server address is in `.rr.yaml`.
+- `$factory->newWorker('task-queue', $options)` creates a logical worker for one Task Queue.
+- Register Workflow classes with `registerWorkflowTypes()`.
+- Register Activities with `registerActivity(Class::class)`. For constructor dependencies, give a factory: `registerActivity(MyActivity::class, fn(\ReflectionClass $class) => $container->get($class->getName()))`.
+- `$factory->run()` starts processing and blocks.
 
 ### Determinism
 
-**Workflow code must be deterministic!** The PHP SDK has no sandbox. All non-deterministic operations must use Temporal-provided APIs or be delegated to activities. Read `references/core/determinism.md` and `references/php/determinism.md` for details.
+**Workflow code must be deterministic!** The PHP SDK has no sandbox. Use `Workflow::now()`, `Workflow::timer()`, `Workflow::sideEffect()` and `Workflow::uuid()` instead of their PHP equivalents. Put all I/O in Activities. Read [Temporal determinism rules](../core/determinism.md) and [PHP determinism rules](determinism.md) to understand more.
 
 ## File Organization Best Practice
 
-**Keep Workflow definitions in separate files from Activity definitions.** Use interfaces to decouple workflows from activity implementations.
+**Keep Workflow definitions in separate files from Activity definitions.** A Workflow refers to an Activity only through its interface.
 
-```
+```text
 my_temporal_app/
 ├── src/
 │   ├── Workflow/
-│   │   ├── GreetingWorkflowInterface.php   # Workflow interface only
-│   │   └── GreetingWorkflow.php            # Workflow implementation
+│   │   ├── GreetingWorkflowInterface.php
+│   │   └── GreetingWorkflow.php
 │   └── Activity/
-│       ├── GreetingActivityInterface.php   # Activity interface only
-│       └── GreetingActivity.php            # Activity implementation
-├── worker.php                              # Worker setup, registers both
-└── starter.php                             # Client code to start workflows
+│       ├── GreetingActivityInterface.php
+│       └── GreetingActivity.php
+├── .rr.yaml          # RoadRunner configuration
+├── worker.php        # Worker entrypoint, started by RoadRunner
+└── starter.php       # Client code that starts workflows
 ```
 
-Workflows reference activities only through their interfaces. This keeps the workflow file free of activity implementation details and avoids unnecessary coupling.
+## Unsupported Features
 
-## Determinism Rules
-
-PHP has **no sandbox**. Non-deterministic code in a workflow will cause history replay failures. Do not use:
-
-| Forbidden | Use Instead |
-|-----------|-------------|
-| `sleep($seconds)` | `yield Workflow::timer($seconds)` |
-| `time()` / `microtime()` / `new \DateTime()` | `Workflow::now()` (returns `\DateTimeImmutable`) |
-| `rand()` / `mt_rand()` / `random_int()` | `yield Workflow::sideEffect(fn() => rand())` |
-| Direct I/O (`file_get_contents`, `curl_exec`, DB queries) | Execute an activity |
-| Blocking SPL functions that depend on external state | Execute an activity |
-| `getenv()` / `$_ENV` reads (non-constant) | Pass via workflow input or use `sideEffect` |
-
-Always `yield` promises returned by activity stubs and `Workflow::*` async methods. Forgetting `yield` means the workflow continues without waiting for the result.
+SDK 2.20 has no Standalone Activities and no Nexus Operations API. For a job queue, use the fallback in the [Temporal job queue guide](../core/job-queue.md).
 
 ## Common Pitfalls
 
-1. **Non-deterministic code in workflows** — Use activities for all I/O, randomness, and time-dependent logic
-2. **Forgetting `yield` on promises** — `$this->activity->greet($name)` returns a promise; without `yield` the workflow gets the promise object, not the result
-3. **Blocking operations in workflow code** — Never call `sleep()`, make HTTP requests, or query a database directly inside a workflow method
-4. **Not heartbeating long-running activities** — Long activities must call `Activity::heartbeat()` periodically or Temporal will time them out
-5. **Using `echo` or `print()` in workflows** — Use `Workflow::getLogger()->info(...)` instead for replay-safe logging
-6. **Mixing workflow and activity classes in the same file** — Keep them separate for clarity and maintainability
-7. **Registering the wrong class** — Register the implementation class (e.g., `GreetingWorkflow::class`), not the interface
-8. **Missing `declare(strict_types=1)`** — Omitting strict types can cause subtle type coercion bugs in workflow data
+1. **Running `php worker.php` directly** - RoadRunner must start the worker. Use `rr serve`.
+2. **Forgetting `yield`** - An Activity stub call returns a promise. Without `yield`, the Workflow gets the promise, not the result.
+3. **Declaring `string` or `void` on a generator method** - PHP rejects it. Use `\Generator` and `#[ReturnType]`.
+4. **Non-deterministic code in workflows** - No sandbox catches `time()`, `rand()`, `sleep()` or a DB query. See [determinism](determinism.md).
+5. **Registering an Activity instance** - `registerActivity()` takes a class name and an optional factory, not an object.
+6. **Incorrect Activity Type names** - The type includes the interface `prefix`. Mocks and untyped stubs must use the full name.
+7. **Using `echo` or `var_dump()` in a worker** - The output goes to the RoadRunner log without levels or context. A direct write to the `STDOUT` stream corrupts the RoadRunner protocol. Use `Workflow::getLogger()` or a PSR-3 logger that writes to STDERR.
+8. **Typing a stub property with the interface only** - `Workflow::newActivityStub()` returns an `ActivityProxy`. Declare the property as `ActivityProxy|MyActivityInterface`, or a `TypeError` blocks the Workflow.
+9. **Shared state in a worker process** - A worker process runs many Activity tasks. Static variables and shared container services keep their values between tasks. Do not keep request or tenant state there.
 
 ## Writing Tests
 
-See `references/php/testing.md` for info on writing tests.
+See [PHP testing guide](testing.md) for info on writing tests.
 
 ## Additional Resources
 
 ### Reference Files
-- **`references/php/patterns.md`** - Signals, queries, child workflows, saga pattern, etc.
-- **`references/php/determinism.md`** - Forbidden operations, safe alternatives, runtime checks
-- **`references/php/error-handling.md`** - ApplicationFailure, retry policies, non-retryable errors, idempotency
-- **`references/php/observability.md`** - Logging, metrics, tracing, Search Attributes
-- **`references/php/testing.md`** - Testing workflows and activities with the PHP SDK
-- **`references/php/versioning.md`** - Patching API, workflow type versioning
-- **`references/core/determinism.md`** - Core determinism concepts shared across all SDKs
+
+- **[PHP workflow patterns](patterns.md)** - Signals, queries, updates, child workflows, saga, batches
+- **[PHP determinism rules](determinism.md)** - Forbidden operations and safe alternatives
+- **[PHP determinism protection](determinism-protection.md)** - Runtime guards, panic policy, replay checks
+- **[PHP gotchas](gotchas.md)** - PHP-specific mistakes, with examples
+- **[PHP error handling](error-handling.md)** - ApplicationFailure, retry policies, timeouts
+- **[PHP data handling](data-handling.md)** - Data converters, serialization context, encryption, payload limits
+- **[PHP observability](observability.md)** - Logging, metrics, tracing, Search Attributes
+- **[PHP testing guide](testing.md)** - Test framework, mocks, time skipping, replay
+- **[PHP versioning](versioning.md)** - `getVersion()`, Workflow Type versioning, Worker Versioning
+- **[PHP advanced features](advanced-features.md)** - Schedules, async completion, worker tuning, Cloud Operations API
+- **[PHP priority and fairness](priority-fairness.md)** - Task Queue Priority and Fairness
+
+### PHP Integrations
+
+This guide uses the SDK directly and works in any PHP project. For optional framework packages (Laravel, Symfony, Spiral), see the [integrations catalog](../core/integrations.md). Reference files live under `references/php/integrations/`.

@@ -1,7 +1,7 @@
 # Temporal PHP Developer Skill
 
 A coding-agent skill for building Temporal applications with the **PHP SDK**.
-Forked from [temporalio/skill-temporal-developer](https://github.com/temporalio/skill-temporal-developer) (PR [#40](https://github.com/temporalio/skill-temporal-developer/pull/40)), trimmed to PHP only.
+Forked from [temporalio/skill-temporal-developer](https://github.com/temporalio/skill-temporal-developer) (PHP support from PR [#40](https://github.com/temporalio/skill-temporal-developer/pull/40)), trimmed to PHP only.
 
 ## Installation
 
@@ -41,5 +41,5 @@ Adjust the directory to your agent's convention — the repo is a standard skill
 ```bash
 git remote add upstream https://github.com/temporalio/skill-temporal-developer.git
 git fetch upstream
-git merge upstream/feature/add-php-support   # or upstream/main once PR #40 is merged
+git merge upstream/main   # then drop non-PHP files/references again
 ```
