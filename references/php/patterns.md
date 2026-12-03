@@ -1,11 +1,10 @@
 # PHP SDK Patterns
 
+Examples omit imports that are the same in every file: `Temporal\Workflow`, `Temporal\Promise`, `Temporal\Activity\ActivityOptions`, `Temporal\Workflow\WorkflowInterface` and `Temporal\Workflow\WorkflowMethod`.
+
 ## Signals
 
 ```php
-use Temporal\Workflow;
-use Temporal\Workflow\WorkflowInterface;
-use Temporal\Workflow\WorkflowMethod;
 use Temporal\Workflow\SignalMethod;
 
 #[WorkflowInterface]
@@ -29,7 +28,6 @@ class OrderWorkflow
     #[WorkflowMethod]
     public function run(): \Generator
     {
-        // Wait for approval
         yield Workflow::await(fn() => $this->approved);
         return sprintf('Processed %d items', count($this->items));
     }
@@ -66,7 +64,7 @@ class DynamicSignalWorkflow
 
 ## Queries
 
-**Important:** Queries must NOT modify workflow state or have side effects.
+**Important:** Queries must NOT modify workflow state or have side effects. Since SDK 2.20, a command (Activity, timer, etc.) from a Query handler throws.
 
 ```php
 use Temporal\Workflow\QueryMethod;
@@ -90,15 +88,17 @@ class StatusWorkflow
     }
 
     #[WorkflowMethod]
-    public function run(): \Generator
+    public function run(array $itemIds): \Generator
     {
+        $activities = Workflow::newActivityStub(
+            ItemActivityInterface::class,
+            ActivityOptions::new()->withStartToCloseTimeout(60),
+        );
+
         $this->status = 'running';
-        for ($i = 0; $i < 100; $i++) {
+        foreach ($itemIds as $i => $itemId) {
             $this->progress = $i;
-            yield Workflow::newActivityStub(
-                MyActivities::class,
-                ActivityOptions::new()->withStartToCloseTimeout(CarbonInterval::minutes(1))
-            )->processItem($i);
+            yield $activities->processItem($itemId);
         }
         $this->status = 'completed';
         return 'done';
@@ -111,6 +111,8 @@ class StatusWorkflow
 For handling queries with names not known at compile time. Use cases for this pattern are rare — most workflows should use statically defined query handlers.
 
 ```php
+use Temporal\DataConverter\ValuesInterface;
+
 #[WorkflowInterface]
 class DynamicQueryWorkflow
 {
@@ -126,8 +128,7 @@ class DynamicQueryWorkflow
     #[WorkflowMethod]
     public function run(): \Generator
     {
-        // ... workflow logic
-        yield Workflow::timer(CarbonInterval::seconds(1));
+        yield Workflow::timer(1);
     }
 }
 ```
@@ -139,7 +140,7 @@ use Temporal\Workflow\UpdateMethod;
 use Temporal\Workflow\UpdateValidatorMethod;
 
 #[WorkflowInterface]
-class OrderWorkflow
+class CartWorkflow
 {
     private array $items = [];
 
@@ -147,17 +148,17 @@ class OrderWorkflow
     public function addItem(string $item): int
     {
         $this->items[] = $item;
-        return count($this->items);  // Returns new count to caller
+        return count($this->items);
     }
 
     #[UpdateValidatorMethod(forUpdate: 'addItem')]
     public function validateAddItem(string $item): void
     {
-        if (empty($item)) {
+        if ($item === '') {
             throw new \InvalidArgumentException('Item cannot be empty');
         }
         if (count($this->items) >= 100) {
-            throw new \OverflowException('Order is full');
+            throw new \OverflowException('Cart is full');
         }
     }
 
@@ -165,65 +166,87 @@ class OrderWorkflow
     public function run(): \Generator
     {
         yield Workflow::await(fn() => count($this->items) > 0);
-        return sprintf('Order with %d items', count($this->items));
+        return sprintf('Cart with %d items', count($this->items));
     }
 }
 ```
 
+An Update handler can be a generator and `yield` Activities. A validator must be read-only.
+
+From a client, start an Update. `startUpdate()` returns after the Update is accepted. `getResult()` waits until it is completed:
+
+```php
+use Temporal\Client\Update\LifecycleStage;
+use Temporal\Client\Update\UpdateOptions;
+
+$stub = $client->newUntypedRunningWorkflowStub('cart-123');
+$handle = $stub->startUpdate(
+    UpdateOptions::new('addItem', LifecycleStage::StageAccepted)->withUpdateId($requestId),
+    'book',
+);
+$count = $handle->getResult();
+```
+
+Use one Update ID per logical request. Retry the same request with the same ID. A client timeout in `getResult()` does not cancel the Update.
+
 ## Child Workflows
 
 ```php
+use Temporal\Workflow\ChildWorkflowOptions;
+use Temporal\Workflow\ParentClosePolicy;
+
 #[WorkflowInterface]
 class ParentWorkflow
 {
     #[WorkflowMethod]
-    public function run(array $orders): \Generator
+    public function run(array $orderIds): \Generator
     {
         $results = [];
-        foreach ($orders as $order) {
-            $result = yield Workflow::newChildWorkflowStub(
-                ProcessOrderWorkflow::class,
+        foreach ($orderIds as $orderId) {
+            $child = Workflow::newChildWorkflowStub(
+                ProcessOrderWorkflowInterface::class,
                 ChildWorkflowOptions::new()
-                    ->withWorkflowId('order-' . $order->id)
-                    ->withParentClosePolicy(ParentClosePolicy::POLICY_ABANDON)
-            )->run($order);
-            $results[] = $result;
+                    ->withWorkflowId('order-' . $orderId)
+                    ->withParentClosePolicy(ParentClosePolicy::Abandon),
+            );
+            $results[] = yield $child->run($orderId);
         }
         return $results;
     }
 }
 ```
 
-Alternatively, use `Workflow::executeChildWorkflow()` for a one-shot call:
+By default, the PHP SDK also cancels `Abandon` children when the parent is cancelled. For real abandon semantics, set `FeatureFlags::$cancelAbandonedChildWorkflows = false` in the worker. See [feature flags](advanced-features.md#feature-flags).
+
+Use `Workflow::executeChildWorkflow()` for an untyped call:
 
 ```php
 $result = yield Workflow::executeChildWorkflow(
-    'ProcessOrderWorkflow',
-    [$order],
-    ChildWorkflowOptions::new()->withWorkflowId('order-' . $order->id)
+    'ProcessOrder',
+    [$orderId],
+    ChildWorkflowOptions::new()->withWorkflowId('order-' . $orderId),
 );
 ```
 
 ## Handles to External Workflows
 
 ```php
+use Temporal\Workflow\WorkflowExecution;
+
 #[WorkflowInterface]
 class CoordinatorWorkflow
 {
     #[WorkflowMethod]
-    public function run(string $targetWorkflowId): \Generator
+    public function run(string $targetWorkflowId, array $data): \Generator
     {
-        // Get stub for external workflow
-        $handle = Workflow::newExternalWorkflowStub(
-            TargetWorkflow::class,
-            $targetWorkflowId
+        $target = Workflow::newExternalWorkflowStub(
+            TargetWorkflowInterface::class,
+            new WorkflowExecution($targetWorkflowId),
         );
 
-        // Signal the external workflow
-        yield $handle->dataReady($dataPayload);
+        yield $target->dataReady($data);
 
-        // Or cancel it
-        yield $handle->cancel();
+        yield Workflow::newUntypedExternalWorkflowStub(new WorkflowExecution($targetWorkflowId))->cancel();
     }
 }
 ```
@@ -231,8 +254,6 @@ class CoordinatorWorkflow
 ## Parallel Execution
 
 ```php
-use Temporal\Workflow;
-
 #[WorkflowInterface]
 class ParallelWorkflow
 {
@@ -240,35 +261,100 @@ class ParallelWorkflow
     public function run(array $items): \Generator
     {
         $activities = Workflow::newActivityStub(
-            MyActivities::class,
-            ActivityOptions::new()->withStartToCloseTimeout(CarbonInterval::minutes(5))
+            ItemActivityInterface::class,
+            ActivityOptions::new()->withStartToCloseTimeout('5 minutes'),
         );
 
-        // Launch all activities in parallel using Workflow::async()
         $promises = [];
         foreach ($items as $item) {
-            $promises[] = Workflow::async(fn() => yield $activities->processItem($item));
+            $promises[] = $activities->processItem($item);
         }
 
-        // Wait for all to complete
-        $results = [];
-        foreach ($promises as $promise) {
-            $results[] = yield $promise;
-        }
-        return $results;
+        return yield Promise::all($promises);
     }
 }
+```
+
+Use `Workflow::async()` to run a sequence of steps as one concurrent branch:
+
+```php
+$branches = [];
+foreach ($orderIds as $orderId) {
+    $branches[] = Workflow::async(function () use ($activities, $orderId) {
+        $reservation = yield $activities->reserve($orderId);
+        return yield $activities->ship($orderId, $reservation);
+    });
+}
+$results = yield Promise::all($branches);
+```
+
+`Promise::all()` rejects on the first rejection. It does not cancel the other branches. `Promise::any()` waits for the first fulfilled promise. `Promise::race()` waits for the first settled promise.
+
+### Bounded Batch Processing
+
+Do not start one Activity per item for a large input. Read a bounded page, process it, and use Continue-As-New between pages:
+
+```php
+#[WorkflowInterface]
+class BatchWorkflow
+{
+    #[WorkflowMethod(name: 'Batch')]
+    public function run(string $batchId, ?string $cursor = null, int $processed = 0): \Generator
+    {
+        $activities = Workflow::newActivityStub(
+            BatchActivityInterface::class,
+            ActivityOptions::new()->withStartToCloseTimeout(60),
+        );
+
+        $page = yield $activities->readPage($batchId, $cursor, 100);
+
+        yield Promise::all(array_map(
+            fn(string $itemId) => $activities->processItem($batchId, $itemId),
+            $page->itemIds,
+        ));
+        $processed += count($page->itemIds);
+
+        if ($page->nextCursor === null) {
+            return $processed;
+        }
+
+        return yield Workflow::continueAsNew('Batch', [$batchId, $page->nextCursor, $processed]);
+    }
+}
+```
+
+Keep only counters and cursors in Workflow state. Store large results outside Temporal and pass references.
+
+To continue the batch when one item fails, turn the terminal failure of an item into an outcome. Let cancellation propagate:
+
+```php
+use Temporal\Exception\Failure\ActivityFailure;
+use Temporal\Exception\Failure\CanceledFailure;
+
+$outcomes = yield Promise::all(array_map(
+    fn(string $itemId) => Workflow::async(function () use ($activities, $batchId, $itemId) {
+        try {
+            yield $activities->processItem($batchId, $itemId);
+            return true;
+        } catch (ActivityFailure $e) {
+            if ($e->getPrevious() instanceof CanceledFailure) {
+                throw $e;
+            }
+            yield $activities->markFailed($batchId, $itemId, $e->getMessage());
+            return false;
+        }
+    }),
+    $page->itemIds,
+));
 ```
 
 ## Continue-as-New
 
 ```php
-use Temporal\Workflow;
-
 #[WorkflowInterface]
 class LongRunningWorkflow
 {
-    #[WorkflowMethod]
+    #[WorkflowMethod(name: 'LongRunning')]
     public function run(WorkflowState $state): \Generator
     {
         while (true) {
@@ -278,12 +364,9 @@ class LongRunningWorkflow
                 return 'done';
             }
 
-            // Continue with fresh history before hitting limits
             if (Workflow::getInfo()->shouldContinueAsNew) {
-                return yield Workflow::continueAsNew(
-                    'LongRunningWorkflow',
-                    [$state]
-                );
+                yield Workflow::await(fn() => Workflow::allHandlersFinished());
+                return yield Workflow::continueAsNew('LongRunning', [$state]);
             }
         }
     }
@@ -292,52 +375,70 @@ class LongRunningWorkflow
 
 ## Saga Pattern (Compensations)
 
-**Important:** Compensation activities should be idempotent — they may be retried (as with ALL activities).
+`Temporal\Workflow\Saga` stores compensations and runs them in reverse order. `compensate()` runs them in a detached cancellation scope, so it also works after the Workflow is cancelled.
 
 ```php
+use Temporal\Workflow\Saga;
+
 #[WorkflowInterface]
-class OrderSagaWorkflow
+class BookingWorkflow
 {
     #[WorkflowMethod]
-    public function run(Order $order): \Generator
+    public function run(string $tripId): \Generator
     {
-        $compensations = [];
         $activities = Workflow::newActivityStub(
-            OrderActivities::class,
-            ActivityOptions::new()->withStartToCloseTimeout(CarbonInterval::minutes(5))
+            BookingActivityInterface::class,
+            ActivityOptions::new()->withStartToCloseTimeout(30),
         );
 
+        $saga = new Saga();
+        $saga->setParallelCompensation(false);
+
         try {
-            // Note: save the compensation BEFORE running the activity,
-            // because the activity could succeed but fail to report (timeout, crash, etc.).
-            // The compensation must handle both reserved and unreserved states.
-            $compensations[] = fn() => yield $activities->releaseInventoryIfReserved($order);
-            yield $activities->reserveInventory($order);
+            // Add the compensation BEFORE the action: the action can succeed and its response can be lost.
+            $saga->addCompensation(fn() => yield $activities->cancelHotel($tripId));
+            yield $activities->bookHotel($tripId);
 
-            $compensations[] = fn() => yield $activities->refundPaymentIfCharged($order);
-            yield $activities->chargePayment($order);
+            $saga->addCompensation(fn() => yield $activities->cancelFlight($tripId));
+            yield $activities->bookFlight($tripId);
 
-            yield $activities->shipOrder($order);
-
-            return 'Order completed';
+            return 'booked';
         } catch (\Throwable $e) {
-            Workflow::getLogger()->error('Order failed, running compensations', ['error' => $e->getMessage()]);
-            foreach (array_reverse($compensations) as $compensate) {
-                try {
-                    yield $compensate();
-                } catch (\Throwable $compErr) {
-                    Workflow::getLogger()->error('Compensation failed', ['error' => $compErr->getMessage()]);
-                }
-            }
+            yield $saga->compensate();
             throw $e;
         }
     }
 }
 ```
 
+Compensation Activities must be idempotent: they can run when the action did not happen, or more than once. `setContinueWithError(true)` continues with the next compensations when one fails.
+
+## Cancellation Scopes
+
+`Workflow::async()` creates a cancellation scope. Cancel it to cancel all its Activities, timers and children:
+
+```php
+use Temporal\Exception\Failure\CanceledFailure;
+
+$scope = Workflow::async(fn() => yield $activities->longRunning());
+
+yield Workflow::timer(30);
+$scope->cancel();
+
+try {
+    yield $scope;
+} catch (CanceledFailure) {
+    Workflow::getLogger()->info('Long running activity was cancelled');
+}
+```
+
+`Workflow::asyncDetached()` creates a scope that is not cancelled with its parent. Use it for [cleanup after Workflow cancellation](gotchas.md#not-handling-workflow-cancellation).
+
 ## Wait Condition with Timeout
 
 ```php
+use Temporal\Workflow\SignalMethod;
+
 #[WorkflowInterface]
 class ApprovalWorkflow
 {
@@ -352,25 +453,30 @@ class ApprovalWorkflow
     #[WorkflowMethod]
     public function run(): \Generator
     {
-        // Wait for approval with 24-hour timeout
-        $approved = yield Workflow::awaitWithTimeout(
-            CarbonInterval::hours(24),
-            fn() => $this->approved
-        );
+        $approved = yield Workflow::awaitWithTimeout('24 hours', fn() => $this->approved);
 
-        if ($approved) {
-            return 'approved';
-        }
-        return 'auto-rejected due to timeout';
+        return $approved ? 'approved' : 'auto-rejected due to timeout';
     }
 }
 ```
 
+`awaitWithTimeout()` returns `true` when a condition is met and `false` on timeout. Since SDK 2.20, give `AwaitOptions` to add a summary to the timer, so that concurrent waits are distinguishable in the UI:
+
+```php
+use Temporal\Workflow\AwaitOptions;
+use Temporal\Workflow\TimerOptions;
+
+yield Workflow::awaitWithTimeout(
+    AwaitOptions::new('24 hours')->withTimerOptions(TimerOptions::new()->withSummary('wait-for-approval')),
+    fn() => $this->approved,
+);
+```
+
+Conditions can be callables, promises or a `Workflow\Mutex`. By default, a rejected promise in a multi-condition await is ignored until the timeout. Since SDK 2.19, set `FeatureFlags::$settleAwaitOnFirstSettledCondition = true` on the worker to unblock on the first settled condition and propagate the rejection. This flag changes the emitted commands: enable it only for new Workflows or with [versioning](versioning.md).
+
 ## Waiting for All Handlers to Finish
 
-Signal and update handlers should generally be non-async (avoid running activities from them). Otherwise, the workflow may complete before handlers finish their execution. However, making handlers non-async sometimes requires workarounds that add complexity.
-
-When async handlers are necessary, use `Workflow::await(Workflow::allHandlersFinished())` at the end of your workflow (or before continue-as-new) to prevent completion until all pending handlers complete.
+Signal and Update handlers can `yield`. They interleave with the main method at each `yield`. Use `Workflow::await(fn() => Workflow::allHandlersFinished())` before completion or Continue-As-New:
 
 ```php
 #[WorkflowInterface]
@@ -381,54 +487,72 @@ class HandlerAwareWorkflow
     {
         // ... main workflow logic ...
 
-        // Before exiting, wait for all handlers to finish
-        yield Workflow::await(Workflow::allHandlersFinished());
+        yield Workflow::await(fn() => Workflow::allHandlersFinished());
         return 'done';
     }
+}
+```
+
+To serialize handlers that change shared state across a `yield`, use one `Temporal\Workflow\Mutex` per Workflow instance:
+
+```php
+use Temporal\Workflow\Mutex;
+use Temporal\Workflow\UpdateMethod;
+
+private Mutex $lock;
+
+public function __construct()
+{
+    $this->lock = new Mutex();
+}
+
+#[UpdateMethod]
+public function reserve(string $sku): \Generator
+{
+    return yield Workflow::runLocked($this->lock, function () use ($sku) {
+        $this->reservations[] = yield $this->activities->reserve($sku);
+        return count($this->reservations);
+    });
 }
 ```
 
 ## Activity Heartbeat Details
 
 ### WHY:
+
 - **Support activity cancellation** — Cancellations are delivered via heartbeat; activities that don't heartbeat won't know they've been cancelled
 - **Resume progress after worker failure** — Heartbeat details persist across retries
 
 ### WHEN:
+
 - **Cancellable activities** — Any activity that should respond to cancellation
 - **Long-running activities** — Track progress for resumability
 - **Checkpointing** — Save progress periodically
 
 ```php
 use Temporal\Activity;
-use Temporal\Activity\ActivityInterface;
-use Temporal\Activity\ActivityMethod;
-use Temporal\Exception\Failure\CanceledFailure;
+use Temporal\Exception\Client\ActivityCompletionException;
 
-#[ActivityInterface]
-class FileProcessingActivities
+final class FileProcessingActivity implements FileProcessingActivityInterface
 {
-    #[ActivityMethod]
-    public function processLargeFile(string $filePath): string
+    public function processLargeFile(string $path): string
     {
-        // Get heartbeat details from previous attempt (if any)
-        $startLine = Activity::hasHeartbeatDetails()
-            ? Activity::getHeartbeatDetails('int')
-            : 0;
+        $startLine = Activity::hasHeartbeatDetails() ? Activity::getHeartbeatDetails('int') : 0;
 
-        $lines = file($filePath);
+        $file = new \SplFileObject($path);
+        $file->seek($startLine);
 
         try {
-            for ($i = $startLine; $i < count($lines); $i++) {
-                $this->processLine($lines[$i]);
-
-                // Heartbeat with progress
-                // If cancelled, heartbeat() throws CanceledFailure
-                Activity::heartbeat($i + 1);
+            while (!$file->eof()) {
+                $line = $file->current();
+                if ($line !== '') {
+                    $this->processLine($line);
+                }
+                $file->next();
+                Activity::heartbeat($file->key());
             }
             return 'completed';
-        } catch (CanceledFailure $e) {
-            // Perform cleanup on cancellation
+        } catch (ActivityCompletionException $e) {
             $this->cleanup();
             throw $e;
         }
@@ -436,16 +560,20 @@ class FileProcessingActivities
 }
 ```
 
+`Activity::heartbeat()` throws an `ActivityCompletionException` when the Activity is cancelled (`ActivityCanceledException`) or paused (`ActivityPausedException`). Always rethrow it. `Activity::getCancellationDetails()` tells the reason. Do not use the exception class to tell a reset from a cancellation: with RoadRunner 3.0.1 and Server 1.32, a reset of a running Activity arrives as `ActivityCanceledException` with `cancelRequested` set.
+
 ## Timers
 
 ```php
+use Temporal\Workflow\TimerOptions;
+
 #[WorkflowInterface]
 class TimerWorkflow
 {
     #[WorkflowMethod]
     public function run(): \Generator
     {
-        yield Workflow::timer(CarbonInterval::hours(1));
+        yield Workflow::timer('1 hour', TimerOptions::new()->withSummary('cool-down'));
         return 'Timer fired';
     }
 }
@@ -455,7 +583,20 @@ class TimerWorkflow
 
 **Purpose**: Reduce latency for short, lightweight operations by skipping the task queue. ONLY use these when necessary for performance. Do NOT use these by default, as they are not durable and distributed.
 
+A local Activity interface must have `#[LocalActivityInterface]`. See [gotchas](gotchas.md#local-activity-without-localactivityinterface). A `#[LocalActivityInterface]` stub without `LocalActivityOptions` throws a `RuntimeException`.
+
 ```php
+use Temporal\Activity\ActivityMethod;
+use Temporal\Activity\LocalActivityInterface;
+use Temporal\Activity\LocalActivityOptions;
+
+#[LocalActivityInterface(prefix: 'Lookup.')]
+interface LookupActivityInterface
+{
+    #[ActivityMethod]
+    public function quickLookup(string $key): string;
+}
+
 #[WorkflowInterface]
 class LocalActivityWorkflow
 {
@@ -463,12 +604,11 @@ class LocalActivityWorkflow
     public function run(): \Generator
     {
         $activities = Workflow::newActivityStub(
-            LookupActivities::class,
-            LocalActivityOptions::new()->withStartToCloseTimeout(CarbonInterval::seconds(5))
+            LookupActivityInterface::class,
+            LocalActivityOptions::new()->withStartToCloseTimeout(5),
         );
 
-        $result = yield $activities->quickLookup('key');
-        return $result;
+        return yield $activities->quickLookup('key');
     }
 }
 ```

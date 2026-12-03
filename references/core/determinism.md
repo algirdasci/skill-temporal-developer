@@ -27,7 +27,7 @@ Replay (Recovery):
 Every workflow operation generates a Command that becomes an Event, here are some examples:
 
 | Workflow Code | Command Generated | Event Stored |
-|--------------|-------------------|--------------|
+| -- | -- | -- |
 | Execute activity | `ScheduleActivityTask` | `ActivityTaskScheduled` |
 | Sleep/timer | `StartTimer` | `TimerStarted` |
 | Child workflow | `StartChildWorkflowExecution` | `ChildWorkflowExecutionStarted` |
@@ -50,42 +50,44 @@ Result: Commands don't match history → NondeterminismError
 ## Sources of Non-Determinism
 
 ### Time-Based Operations
+
 - `datetime.now()`, `time.time()`, `Date.now()`
 - Different value on each execution
 
 ### Random Values
+
 - `random.random()`, `Math.random()`, `uuid.uuid4()`
 - Different value on each execution
 
 ### External State
+
 - Reading files, environment variables, databases, networking / HTTP calls
 - State may change between executions
 
 ### Non-Deterministic Iteration
+
 - Map/dict iteration order (in some languages)
 - Set iteration order
 
 ### Threading/Concurrency
+
 - Race conditions produce different outcomes
 - Non-deterministic ordering
 
 ## **Central Concept**: Place Non-Determinism within Activities
 
-In Temporal, activities are the primary mechanism for making non-deterministic code durable and persisted in workflow history. Generally speaking, you should place sources of non-determinism in activities, which provides durability and recording of results, as well as automated retries and more. See `references/php/php.md` for how to do this in practice.
+In Temporal, activities are the primary mechanism for making non-deterministic code durable and persisted in workflow history. Generally speaking, you should place sources of non-determinism in activities, which provides durability and recording of results, as well as automated retries and more. See `references/php/php.md` for the language you are working in for how to do this in practice.
 
-For a few simple cases, like timestamps, random values, UUIDs, etc. the Temporal SDK in your language may provide durable variants that are simple to use. See `references/php/determinism.md` for PHP-specific details.
-
-## SDK Protection Mechanisms
-Each Temporal SDK language provides a protection mechanism to make it easier to catch non-determinism errors earlier in development:
-
-- PHP: The PHP SDK performs runtime checks that detect adding, removing, or reordering of commands (activity calls, timers, child workflows, etc.). It does NOT have a sandbox — developers must be disciplined about avoiding non-deterministic operations in workflow code.
-
+For a few simple cases, like timestamps, random values, UUIDs, etc. the Temporal SDK in your language may provide durable variants that are simple to use. See `references/php/determinism.md` for the language you are working in for more info.
 
 ## Detecting Non-Determinism
 
 ### During Execution
+
 - `NondeterminismError` raised when Commands don't match Events
 - Workflow becomes blocked until code is fixed
+
+The PHP SDK has no workflow sandbox: replay checks detect command/history mismatches but do not block arbitrary PHP I/O. See [PHP determinism protection](../php/determinism-protection.md) for its safeguards and limits.
 
 ### Testing with Replay
 
@@ -94,17 +96,21 @@ Replay tests verify that workflows follow identical code paths when re-run, by a
 ## Recovery from Non-Determinism
 
 ### Accidental Change
+
 If you accidentally introduced non-determinism:
+
 1. Revert code to match what's in history
 2. Restart worker
 3. Workflow auto-recovers
 
 ### Intentional Change
+
 If you need to change workflow logic:
+
 1. Use the **Patching API** to support both old and new code paths
 2. Or terminate old workflows and start new ones with updated code
 
-See `versioning.md` for patching details.
+See [versioning guide](versioning.md) for patching details.
 
 ## Best Practices
 
