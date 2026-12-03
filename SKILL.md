@@ -1,6 +1,6 @@
 ---
 name: temporal-developer
-description: Develop, debug, and manage Temporal applications with the PHP SDK. Use when the user is building workflows, activities, workers, or background job queues with the Temporal PHP SDK (including Laravel), debugging issues like non-determinism errors, stuck workflows, or activity retries, using Temporal CLI, Temporal Server, or Temporal Cloud, running Temporal with Docker Compose, instrumenting Workers and Clients (metrics export, tracing, logging, Worker heartbeat settings), or working with durable execution concepts like signals, queries, heartbeats, versioning, continue-as-new, child workflows, or saga patterns. Also use when the user mentions "run a Temporal workflow from the CLI", "start a dev server", "run temporal server start-dev", "temporal workflow start", "temporal workflow execute", "temporal workflow signal", "temporal workflow query", "temporal workflow update". Not for metric queries or alerts (temporal-observability) or serverless Workers (temporal-serverless).
+description: Develop, debug, and manage Temporal applications with the PHP SDK. Use when the user is building workflows, activities, workers, or background job queues with the Temporal PHP SDK, in plain PHP or any framework (Laravel, Symfony, Spiral, etc.), debugging issues like non-determinism errors, stuck workflows, or activity retries, using Temporal CLI, Temporal Server, or Temporal Cloud, running Temporal with Docker Compose, instrumenting Workers and Clients (metrics export, tracing, logging, Worker heartbeat settings), or working with durable execution concepts like signals, queries, heartbeats, versioning, continue-as-new, child workflows, or saga patterns. Also use when the user mentions "run a Temporal workflow from the CLI", "start a dev server", "run temporal server start-dev", "temporal workflow start", "temporal workflow execute", "temporal workflow signal", "temporal workflow query", "temporal workflow update". Not for metric queries or alerts (temporal-observability) or serverless Workers (temporal-serverless).
 ---
 
 # Skill: temporal-developer
@@ -106,4 +106,4 @@ When a developer says "task queue" they may mean "job queue": Celery, Dramatiq, 
 
 ## Third-Party Integrations
 
-For PHP framework integrations (Laravel, etc.), see the **[integrations catalog](references/core/integrations.md)**.
+The PHP references are framework-agnostic. For optional framework wiring (Laravel, Symfony, Spiral), see the **[integrations catalog](references/core/integrations.md)**.

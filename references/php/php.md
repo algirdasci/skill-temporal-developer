@@ -271,4 +271,4 @@ See [PHP testing guide](testing.md) for info on writing tests.
 
 ### PHP Integrations
 
-For PHP-specific third-party integrations (Laravel, etc.), see [integrations catalog](../core/integrations.md) and filter for PHP. Reference files live under `references/php/integrations/`.
+This guide uses the SDK directly and works in any PHP project. For optional framework packages (Laravel, Symfony, Spiral), see the [integrations catalog](../core/integrations.md). Reference files live under `references/php/integrations/`.
